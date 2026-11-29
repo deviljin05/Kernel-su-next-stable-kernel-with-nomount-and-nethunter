@@ -816,15 +816,15 @@ jobs:
         working-directory: kernel_workspace
         run: |
           set -euo pipefail
-          LLD_PATH=$(find prebuilts-master -type f -name 'ld.lld' | head -n1)
-          if [ -n "$LLD_PATH" ]; then
+          FOUND=0
+          # Symlink ld -> ld.lld in EVERY clang bin dir (kernel may use a newer clang than the first one found)
+          while IFS= read -r LLD_PATH; do
             BIN_DIR=$(dirname "$LLD_PATH")
             [ -e "$BIN_DIR/ld" ] || ln -s ld.lld "$BIN_DIR/ld"
             echo "Symlinked ld -> ld.lld in $BIN_DIR"
-            echo "CLANG_BIN_DIR=${BIN_DIR}" >> "$GITHUB_ENV"
-          else
-            echo "::warning::no ld.lld found under prebuilts-master"
-          fi
+            FOUND=1
+          done < <(find prebuilts-master -type f -name 'ld.lld')
+          [ "$FOUND" -eq 1 ] || echo "::warning::no ld.lld found under prebuilts-master"
 
       - name: Build kernel
         working-directory: kernel_workspace
@@ -876,9 +876,21 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth=1 -b v5.3.9 https://github.com/aircrack-ng/rtl8188eus.git rtl8188eus
-          LLVM_AR_PATH=$(find prebuilts-master -type f -name 'llvm-ar' | head -n1)
-          if [ -z "$LLVM_AR_PATH" ]; then echo "::error::llvm-ar not found"; exit 1; fi
-          LLVM_BIN_DIR="$(cd "$(dirname "$LLVM_AR_PATH")" && pwd)"
+
+          # FIX: use the SAME clang the kernel build used.
+          # The old clang-r383902 (clang 11) cannot assemble rcpc/ldapr, which
+          # the newer 5.10.x LTS kernels emit in inline asm -> LTO link error.
+          CLANG_VER=$(grep -hE '^CLANG_VERSION=' common/build.config.constants common/build.config.common 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '"' || true)
+          LLVM_BIN_DIR=""
+          if [ -n "${CLANG_VER:-}" ] && [ -d "prebuilts-master/clang/host/linux-x86/clang-${CLANG_VER}/bin" ]; then
+            LLVM_BIN_DIR="$(cd "prebuilts-master/clang/host/linux-x86/clang-${CLANG_VER}/bin" && pwd)"
+          else
+            # fallback: newest clang-r* directory available
+            NEWEST=$(ls -d prebuilts-master/clang/host/linux-x86/clang-r*/ | sort -V | tail -n1)
+            LLVM_BIN_DIR="$(cd "${NEWEST}bin" && pwd)"
+          fi
+          [ -x "$LLVM_BIN_DIR/llvm-ar" ] || { echo "::error::llvm-ar not found in $LLVM_BIN_DIR"; exit 1; }
+          [ -e "$LLVM_BIN_DIR/ld" ] || ln -s ld.lld "$LLVM_BIN_DIR/ld" 2>/dev/null || true
           echo "Using LLVM toolchain at: $LLVM_BIN_DIR"
           export PATH="${LLVM_BIN_DIR}:${PATH}"
           cd rtl8188eus
