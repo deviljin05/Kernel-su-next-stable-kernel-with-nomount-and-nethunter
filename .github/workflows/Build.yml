@@ -154,15 +154,120 @@ jobs:
             perl -i -pe 's/ignored_mask:%x/ignored_mask:0/g' fs/notify/fdinfo.c
           fi
 
+      # ============================================================
+      # FIXED: SUSFS patch step
+      # Before: any .rej (e.g. fs/stat.c hunk #6) = hard fail.
+      # Now: run patch, then auto-apply rejected hunks with a
+      # whitespace-tolerant matcher; fail only if that also fails.
+      # ============================================================
       - name: Apply SUSFS kernel patch
         working-directory: kernel_workspace/common
         run: |
-          set -euo pipefail
-          if ! patch -p1 --fuzz=3 < 50_add_susfs_in_gki-android12-5.10.patch; then
-            echo "::error::SUSFS patch failed to apply cleanly — .rej files below:"
-            find . -name "*.rej"
+          set -uo pipefail
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch || true
+
+          REJS=$(find . -name "*.rej")
+          if [ -z "$REJS" ]; then
+            echo "[ok] patch applied cleanly"
+            exit 0
+          fi
+
+          echo "===== rejects found, trying auto-fix ====="
+          for r in $REJS; do echo "--- $r ---"; cat "$r"; done
+
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          def norm(s):
+              return " ".join(s.split())
+
+          def find_block(lines, block):
+              n = len(block)
+              if n == 0:
+                  return []
+              nb = [norm(x) for x in block]
+              hits = []
+              for i in range(len(lines) - n + 1):
+                  if [norm(x) for x in lines[i:i+n]] == nb:
+                      hits.append(i)
+              return hits
+
+          def apply_hunk(lines, hunk):
+              old = [t for tag, t in hunk if tag in " -"]
+              new = [t for tag, t in hunk if tag in " +"]
+              # 1) full match (context + removed lines)
+              h = find_block(lines, old)
+              if len(h) == 1:
+                  i = h[0]
+                  return lines[:i] + new + lines[i+len(old):]
+              # 2) match only the removed lines
+              rem = [t for tag, t in hunk if tag == "-"]
+              adds = [t for tag, t in hunk if tag == "+"]
+              if rem:
+                  h = find_block(lines, rem)
+                  if len(h) == 1:
+                      i = h[0]
+                      return lines[:i] + adds + lines[i+len(rem):]
+                  return None
+              # 3) pure addition: anchor on surrounding context
+              first = next((k for k, (tag, _) in enumerate(hunk) if tag == "+"), None)
+              if first is None:
+                  return None
+              before = [t for tag, t in hunk[:first] if tag == " "]
+              last_add = max(k for k, (tag, _) in enumerate(hunk) if tag == "+")
+              after = [t for tag, t in hunk[last_add+1:] if tag == " "]
+              for blen in range(len(before), 0, -1):
+                  h = find_block(lines, before[-blen:])
+                  if len(h) == 1:
+                      i = h[0] + blen
+                      return lines[:i] + adds + lines[i:]
+              for alen in range(len(after), 0, -1):
+                  h = find_block(lines, after[:alen])
+                  if len(h) == 1:
+                      i = h[0]
+                      return lines[:i] + adds + lines[i:]
+              return None
+
+          all_ok = True
+          for rej in sorted(pathlib.Path(".").rglob("*.rej")):
+              target = pathlib.Path(str(rej)[:-4])
+              if not target.exists():
+                  print(f"[err] {target} missing")
+                  all_ok = False
+                  continue
+              lines = target.read_text().split("\n")
+              hunks, cur = [], None
+              for l in rej.read_text().split("\n"):
+                  if l.startswith("@@"):
+                      cur = []
+                      hunks.append(cur)
+                      continue
+                  if cur is None or l.startswith("\\"):
+                      continue
+                  if l[:1] in (" ", "+", "-"):
+                      cur.append((l[0], l[1:]))
+              file_ok = True
+              for n, hk in enumerate(hunks, 1):
+                  res = apply_hunk(lines, hk)
+                  if res is None:
+                      print(f"[err] {target}: hunk {n} could not be auto-applied")
+                      file_ok = False
+                  else:
+                      lines = res
+                      print(f"[ok] {target}: hunk {n} applied manually")
+              if file_ok:
+                  target.write_text("\n".join(lines))
+                  rej.unlink()
+              else:
+                  all_ok = False
+          sys.exit(0 if all_ok else 1)
+          PYEOF
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::error::SUSFS patch rejects could not be auto-fixed"
             exit 1
           fi
+          find . -name "*.orig" -delete
 
       - name: Fix SUSFS set_nameidata argument mismatch
         working-directory: kernel_workspace/common
